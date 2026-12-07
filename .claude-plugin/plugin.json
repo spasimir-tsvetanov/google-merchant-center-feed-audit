@@ -1,0 +1,11 @@
+{
+  "name": "google-merchant-center-feed-audit",
+  "version": "1.1.0",
+  "description": "Audit a Google Merchant Center product feed and generate a scored Google Shopping readiness report with issues, quick wins, title rewrites and a 30-day roadmap, as files and as a shareable artifact page.",
+  "author": {
+    "name": "Spasimir Tsvetanov, PhD"
+  },
+  "repository": "https://github.com/spasimir-tsvetanov/google-merchant-center-feed-audit",
+  "license": "Proprietary",
+  "keywords": ["google-shopping", "merchant-center", "product-feed", "feed-audit", "ecommerce"]
+}
