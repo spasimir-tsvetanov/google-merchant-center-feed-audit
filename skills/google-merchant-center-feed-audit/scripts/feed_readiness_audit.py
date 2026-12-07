@@ -36,6 +36,7 @@ FIELD_ALIASES = {
     "price": ["price", "regular_price", "g:price"],
     "sale_price": ["sale_price", "compare_at_price", "discounted_price", "g:sale_price"],
     "availability": ["availability", "stock_status", "inventory_status", "g:availability"],
+    "availability_date": ["availability_date", "g:availability_date"],
     "brand": ["brand", "vendor", "manufacturer", "g:brand"],
     "gtin": ["gtin", "barcode", "ean", "upc", "isbn", "g:gtin"],
     "mpn": ["mpn", "manufacturer_part_number", "g:mpn"],
@@ -64,6 +65,15 @@ FEMALE_RE = re.compile(r"\b(women(?:['’]?s)?|womens|ladies|lady|female|girls?(
 MALE_RE = re.compile(r"\b(men(?:['’]?s)?|mens|male|boys?(?:['’])?)\b", re.I)
 KIDS_RE = re.compile(r"\b(kids?|girls?|boys?|toddlers?|youth|baby|infants?)\b", re.I)
 GIFT_CARD_RE = re.compile(r"\b(e-?gift ?cards?|gift ?cards?|gift ?certificates?|gift ?vouchers?)\b", re.I)
+PRODUCT_NOUN_RE = re.compile(
+    r"\b(t-?shirts?|tees?|shirts?|polos?|tops?|dress(?:es)?|hoodies?|quarter zip|pullovers?|shorts?|trunks?|"
+    r"boardshorts?|pants?|jackets?|hats?|caps?|bags?|totes?|flasks?|briefs?|boxers?|skirts?|rompers?|onesies?|"
+    r"sweaters?|sweatshirts?|blouses?|tanks?|vests?|socks?|masks?|bottles?|tumblers?|towels?|button front|"
+    r"button down|swimsuits?|bikinis?|leggings?|jeans|shoes?|sneakers?|sandals?|boots?)\b", re.I)
+AUDIENCE_WORD_RE = re.compile(r"\b(men['’]?s|mens|women['’]?s|womens|ladies|girls['’]?|boys['’]?|kids['’]?|"
+                              r"toddlers?|youth|unisex|baby|infants?)(?=\s|$)", re.I)
+ACCESSORY_RE = re.compile(r"\b(hats?|caps?|bags?|totes?|flasks?|bottles?|tumblers?|towels?|masks?|wallets?|keychains?|stickers?|mugs?)\b", re.I)
+SIZE_RE = re.compile(r"^(?:\d?X{0,4}[SL]|XXS|XS|M|S|L|\d{1,3}(?:\.\d)?|\d+[-/]\d+|\d+T|\d+X|ONE SIZE|OS|OSFA|[SML]/[SML]|(?:SMALL|MEDIUM|LARGE)|\d{2}W? ?X? ?\d{0,2}L?)$", re.I)
 KEEP_UPPER = {"NFL", "MLB", "NCAA", "NBA", "NHL", "MLS", "USA", "UK", "EU", "XS", "XXS", "S", "M", "L", "XL", "XXL",
               "XXXL", "UV", "UPF", "LED", "USB", "TV", "DIY", "II", "III", "IV"}
 
@@ -312,6 +322,8 @@ def add_issue(issues: List[Dict[str, Any]], code: str, title: str, severity: str
         "recommendation": recommendation,
         "owner": owner,
         "samples": [sample_summary(r) for r in sample_rows[:25]],
+        # Every affected row (index into the feed), for the full item lists; not written to the JSON report
+        "item_index": list(dict.fromkeys(r["_i"] for r in sample_rows if "_i" in r)),
     })
 
 
@@ -445,10 +457,162 @@ def improved_title(row: Dict[str, str], brand_display: Optional[Dict[str, str]] 
     return title[:150] if title else (raw_title[:150] or core[:150])
 
 
-def analyze(rows: List[Dict[str, str]], focus: str = "overall Google Shopping readiness") -> Dict[str, Any]:
+def detect_title_style(rows: List[Dict[str, str]], brand_display: Dict[str, str]) -> Dict[str, Any]:
+    """Read the feed's own title convention so rewrites look like the rest of the shop's titles.
+
+    case        'upper' when most titles are written in capitals (ignoring the brand), else 'mixed'
+    brand_mode  'pipe' when titles put the brand after the product name ('NAME | Brand COLOUR / SIZE'), else 'prefix'
+    brand_text  brand spelling exactly as the titles write it, per brand key
+    variant_sep ' / ' when titles join colour and size with a slash
+    """
+    spellings = {brand_key(v): v for v in brand_display.values() if v and not is_invalid_brand(v)}
+    titles = [r.get("title", "").strip() for r in rows if r.get("title", "").strip()]
+    n = max(1, len(titles))
+    after_pipe: Dict[str, Counter] = defaultdict(Counter)
+    upper = slash = 0
+    for t in titles:
+        bare = t
+        if "|" in t:
+            seg = t.split("|", 1)[1].strip()
+            for key, sp in spellings.items():
+                if seg.lower().startswith(sp.lower()):
+                    after_pipe[key][seg[:len(sp)]] += 1
+                    bare = t.replace(seg[:len(sp)], " ")
+                    break
+        letters = [c for c in bare if c.isalpha()]
+        if letters and sum(c.isupper() for c in letters) / len(letters) >= 0.85:
+            upper += 1
+        if " / " in t:
+            slash += 1
+    piped = sum(sum(c.values()) for c in after_pipe.values())
+    brand_text = dict(spellings)
+    for key, c in after_pipe.items():
+        brand_text[key] = c.most_common(1)[0][0]
+    return {
+        "case": "upper" if upper / n >= 0.6 else "mixed",
+        "brand_mode": "pipe" if piped / n >= 0.3 else "prefix",
+        "brand_text": brand_text,
+        "variant_sep": " / " if slash / n >= 0.3 else " ",
+        "upper_share": pct(upper, n),
+        "pipe_share": pct(piped, n),
+    }
+
+
+def house_title(row: Dict[str, str], style: Dict[str, Any], brand_display: Dict[str, str], case_override: str = "keep") -> str:
+    """Rewrite a title in the feed's own convention, adding only what the item's data supports:
+    the brand (as the titles spell it), a gender word, a product noun from product_type, colour and size.
+
+    For a pipe-style feed:  NAME | Brand COLOUR / SIZE  (keeps any fit segment such as TAILORED / RED / S)."""
+    raw = re.sub(r"\s+", " ", (row.get("title") or "").strip())
+    if not raw or GIFT_CARD_RE.search(raw):
+        return raw
+    upper = style.get("case") == "upper" and case_override != "title"
+    rb = (row.get("brand") or "").strip()
+    brand = style.get("brand_text", {}).get(brand_key(rb)) or brand_display.get(rb, rb)
+    if is_invalid_brand(brand):
+        # brand field says 'clearance' or a domain: use a feed brand only if this title already names it
+        brand = next((sp for sp in style.get("brand_text", {}).values()
+                      if re.search(r"(?<![A-Za-z])" + re.escape(sp) + r"(?![A-Za-z])", raw, re.I)), "")
+
+    def finish(text: str) -> str:
+        text = re.sub(r"\s{2,}", " ", text).strip()
+        if upper:
+            return text.upper().replace("’", "'")
+        return smart_case(text) if case_override == "title" or text.upper() == text else text
+
+    if style.get("brand_mode") != "pipe":
+        t = improved_title(row, brand_display)
+        if upper:
+            t = t.upper()
+            if brand:
+                t = re.sub(re.escape(brand.upper()), brand, t, count=1)
+        return t
+
+    name, right = (raw.split("|", 1) + [""])[:2] if "|" in raw else (raw, "")
+    name, right = name.strip(), right.strip()
+    variant: List[str] = []
+    descriptors: List[str] = []
+    size = (row.get("size") or "").strip()
+    color = (row.get("color") or "").strip()
+    if right:
+        if brand and right.lower().startswith(brand.lower()):
+            right = right[len(brand):].strip()
+        segs = [s.strip() for s in right.split(" / ") if s.strip()]
+        if segs:
+            # Mixed-case words right after the brand ("Men's Aloha Shirt BUTTON FRONT") are product words, not a variant
+            words = segs[0].split()
+            k = 0
+            while k < len(words) and re.search(r"[a-z]", words[k]):
+                k += 1
+            descriptors, segs[0] = words[:k], " ".join(words[k:])
+            variant = [s for s in segs if s]
+    else:
+        rest = name
+        if size and rest.lower().endswith(" / " + size.lower()):
+            rest, variant = rest[: -len(size) - 3].strip(), [size]
+            if color and rest.lower().endswith(" " + color.lower()):
+                rest, variant = rest[: -len(color)].strip(), [color, size]
+        elif color and rest.lower().endswith(" " + color.lower()) and len(rest) > len(color) + 6:
+            rest, variant = rest[: -len(color)].strip(), [color]
+        name = rest.rstrip(" /")  # "... CLASSIC PULLOVER / WHITE / L": the fit word stays in the name
+
+    if brand:
+        name = re.sub(r"(?<![A-Za-z])" + re.escape(brand) + r"(?![A-Za-z])", " ", name, flags=re.I).strip(" -|")
+    if descriptors and " ".join(descriptors).lower() not in name.lower():
+        name = name + " " + " ".join(descriptors)
+
+    # Product noun from the item's own product_type when the name has none ("KOI STREAM" -> "KOI STREAM ... SHIRT")
+    added_noun = ""
+    if not PRODUCT_NOUN_RE.search(name):
+        pt = AUDIENCE_WORD_RE.sub(" ", (row.get("product_type") or "").split(">")[-1])
+        m = None
+        for m in PRODUCT_NOUN_RE.finditer(pt):
+            pass
+        if m:
+            have = set(re.findall(r"[a-z0-9']+", name.lower()))
+            words = [w for w in pt[: m.end()].split() if w.lower() not in have][-3:]
+            added_noun = " ".join(words)
+            name = (name + " " + added_noun).strip()
+
+    # Gender word in front, only when the title names no audience
+    g, age = (row.get("gender") or "").strip().lower(), (row.get("age_group") or "").strip().lower()
+    accessory = ACCESSORY_RE.search(name) and not re.search(r"\b(shirt|polo|tee|dress|top|short|hoodie)", name, re.I)
+    if not accessory and not re.match(r"the\s", name, re.I) and not AUDIENCE_WORD_RE.search(name) \
+            and not FEMALE_RE.search(name) and not MALE_RE.search(name) and not KIDS_RE.search(name):
+        word = ""
+        if age in {"kids", "toddler", "infant", "newborn"}:
+            word = {"male": "Boys'", "female": "Girls'"}.get(g, "Kids'")
+        elif g in {"male", "female"}:
+            word = {"male": "Men's", "female": "Women's"}[g]
+        if word:
+            name = word + " " + name
+
+    # Colour and size from the attributes when the title has none (never a second colour, never a pattern name)
+    low = [v.lower() for v in variant]
+    if color and color.lower() not in low and not (set(re.findall(r"[a-z]+", color.lower())) & PATTERN_WORDS) \
+            and len([v for v in low if v != size.lower()]) == 0 and color.lower() not in name.lower():
+        variant.insert(len(variant) - (1 if size and size.lower() in low else 0), color)
+    if size and size.lower() not in [v.lower() for v in variant] and not any(SIZE_RE.match(v) for v in variant):
+        variant.append(size)  # never a second size: a title/attribute size conflict is reported separately
+
+    def build(nm: str) -> str:
+        return finish(nm) + (" | " + brand if brand else "") + (" " + finish(" / ".join(variant)) if variant else "")
+
+    title = build(name)
+    if len(title) > 150 and added_noun:
+        title = build(name[: -len(added_noun)].strip())
+    if len(title) > 150:
+        tail = len(title) - len(finish(name))
+        title = build(finish(name)[: max(20, 150 - tail)].rsplit(" ", 1)[0])
+    return title
+
+
+def analyze(rows: List[Dict[str, str]], focus: str = "overall Google Shopping readiness", title_case: str = "keep") -> Dict[str, Any]:
     total = len(rows)
     if total == 0:
         raise ValueError("No product rows found in the feed.")
+    for i, r in enumerate(rows):
+        r["_i"] = i  # row position, so every issue can list all of its items
 
     issues: List[Dict[str, Any]] = []
 
@@ -524,20 +688,33 @@ def analyze(rows: List[Dict[str, str]], focus: str = "overall Google Shopping re
             title_ids[r["title"].strip().lower()].add(r.get("id", ""))
     dup_title_rows = [r for r in rows if len(title_ids.get(r.get("title", "").strip().lower(), ())) > 1]
 
+    style = detect_title_style(rows, brand_display)
+    house_caps = style["case"] == "upper" and title_case != "title"
+
     title_score = 0
     title_score += score_ratio((total - len(missing_title)) / total, 3)
     title_score += score_ratio((total - len(short_title)) / total, 4)
-    title_score += score_ratio((total - len(caps_title) - len(spam_title)) / total, 3)
+    # Capitals that are the shop's deliberate house style are reported, not scored
+    title_score += score_ratio((total - (0 if house_caps else len(caps_title)) - len(spam_title)) / total, 3)
     title_score += score_ratio((total - len(brand_missing_title)) / total, 3)
     title_score += score_ratio((total - len(pt_missing_title)) / total, 4)
     title_score += score_ratio((total - len(dup_title_rows)) / total, 3)
 
     add_issue(issues, "thin_titles", "Product titles are too short or vague", "high", "high", "low", len(short_title), total,
               "Rewrite weak titles using brand + product type + product name + key attributes. Start with priority products.", "Marketing / Feed owner", short_title)
+    sample_brand = next(iter(style["brand_text"].values()), "Brand")
     add_issue(issues, "brand_missing_from_title", "Brand name missing from title", "high", "high", "low", len(brand_missing_title), total,
-              "Put the brand first: Brand + gender + product name + type + colour + size. Branded titles match brand searches and read as trustworthy. A feed rule can prepend it in one step.", "Marketing / Feed owner", brand_missing_title)
-    add_issue(issues, "title_all_caps", "Titles written in ALL CAPS", "medium", "medium", "low", len(caps_title), total,
-              "Convert to Title Case (keep league names, sizes and codes upper-case). All-caps titles read as shouting and Google can flag excessive capitalisation.", "Marketing / Copywriter", caps_title)
+              (f"Add the brand the way the rest of your titles do: NAME | {sample_brand} COLOUR / SIZE. The full list of suggested titles keeps that pattern. "
+               if style["brand_mode"] == "pipe" else
+               "Put the brand first: Brand + gender + product name + type + colour + size. A feed rule can prepend it in one step. ")
+              + "Branded titles match brand searches and read as trustworthy.", "Marketing / Feed owner", brand_missing_title)
+    if house_caps:
+        add_issue(issues, "title_all_caps", "Titles in ALL CAPS (your house style)", "low", "low", "low", len(caps_title), total,
+                  f"{style['upper_share']}% of titles use capitals, so the suggested titles keep them. Note that Google's editorial standards "
+                  "discourage excessive capitalisation; if Merchant Center ever flags it, re-run the audit with --title-case title.", "Marketing", caps_title)
+    else:
+        add_issue(issues, "title_all_caps", "Titles written in ALL CAPS", "medium", "medium", "low", len(caps_title), total,
+                  "Convert to Title Case (keep league names, sizes and codes upper-case). All-caps titles read as shouting and Google can flag excessive capitalisation.", "Marketing / Copywriter", caps_title)
     add_issue(issues, "title_spam_risk", "Promotional or repetitive wording in titles", "medium", "medium", "low", len(spam_title), total,
               "Remove promotional claims (sale, free, discount) and repeated words from titles. Promotions belong in sale_price and Promotions, not the title.", "Marketing / Copywriter", spam_title)
     add_issue(issues, "duplicate_titles", "Different items share the exact same title", "medium", "medium", "low", len(dup_title_rows), total,
@@ -672,6 +849,15 @@ def analyze(rows: List[Dict[str, str]], focus: str = "overall Google Shopping re
 
     add_issue(issues, "audience_mismatch", "Gender or age group contradicts the title/product type", "high", "high", "low", len(gender_mismatch), total,
               "Examples: gender=male on items whose title or product type says Women's, or age_group=adult on kids' items. A feed rule (product type contains WOMEN -> gender female) fixes most of them; wrong values send ads to the wrong shoppers.", "Feed owner", gender_mismatch)
+    size_conflict = []
+    for r in rows:
+        t, sz = r.get("title", ""), r.get("size", "").strip()
+        m = re.search(r"/\s*([^/|]+?)\s*$", t)
+        if sz and m and SIZE_RE.match(m.group(1).strip()) and m.group(1).strip().lower() != sz.lower():
+            size_conflict.append(r)
+    add_issue(issues, "title_size_conflict", "Size in the title differs from the size attribute", "medium", "medium", "low", len(size_conflict), total,
+              "The title names one size and the size field another (e.g. title ends in 3XL, size says S). Shoppers filter by the size field and land on the wrong variant. "
+              "Check which one is right in the shop; the suggested titles keep the title's size and do not add a second one.", "Feed owner", size_conflict)
     add_issue(issues, "pattern_in_color", "Colour field holds a pattern name (Floral, Geometric...)", "medium", "medium", "low", len(pattern_color_rows), total,
               "Put the dominant colour(s) in color, e.g. 'Navy/White', and move the print name into pattern. Shoppers filter by colour, not by 'Floral'.", "Feed owner / Merchandising", pattern_color_rows)
     if apparel_rows and len(no_material_rows) / len(apparel_rows) > 0.3:
@@ -694,23 +880,54 @@ def analyze(rows: List[Dict[str, str]], focus: str = "overall Google Shopping re
             return 0
 
     has_clicks = any(has_value(r, "clicks") for r in rows)
-    total_clicks = sum(clicks_of(r) for r in rows) if has_clicks else 0
-    oos_clicks = sum(clicks_of(r) for r in oos_rows) if has_clicks else 0
+    # Availability is today's snapshot; clicks cover a past period when these items may well have been in stock.
+    # So out-of-stock is not an error: the question is what can serve right now. Out-of-stock items stay approved
+    # but do not serve in Shopping ads until the feed says in stock again.
+    groups: Dict[str, List[Dict[str, str]]] = defaultdict(list)
+    for r in rows:
+        groups[r.get("item_group_id") or r.get("id") or str(r["_i"])].append(r)
+
+    def is_oos(r: Dict[str, str]) -> bool:
+        return r.get("availability", "").strip().lower() == "out of stock"
+
+    full_oos = {g: items for g, items in groups.items() if all(is_oos(r) for r in items)}
+    part_oos = {g: items for g, items in groups.items() if g not in full_oos and any(is_oos(r) for r in items)}
+
+    def product_name(items: List[Dict[str, str]]) -> str:
+        """The words all variants' titles share, without the colour/size tail."""
+        heads = [r.get("title", "").split("|")[0].split() for r in items]
+        common = []
+        for ws in zip(*heads):
+            if len(set(w.lower() for w in ws)) > 1:
+                break
+            common.append(ws[0])
+        name = " ".join(common)
+        size, color = items[0].get("size", "").strip(), items[0].get("color", "").strip()
+        for tail in ([" / " + size] if size and len(items) == 1 else []) + ([" /"]) + ([" " + color] if color else []):
+            if name.lower().endswith(tail.lower()):
+                name = name[: -len(tail)]
+        return name.strip() or items[0].get("title", "")
+
+    restock = sorted(full_oos.values(), key=lambda items: -sum(clicks_of(r) for r in items))
     stock = {
         "out_of_stock": len(oos_rows),
         "out_of_stock_percent": pct(len(oos_rows), total),
+        "products": len(groups),
+        "products_fully_out_of_stock": len(full_oos),
+        "products_partly_out_of_stock": len(part_oos),
+        "products_serving": len(groups) - len(full_oos),
+        "variants_out_of_stock_in_partly": sum(sum(1 for r in items if is_oos(r)) for items in part_oos.values()),
         "clicks_available": has_clicks,
-        "total_clicks": total_clicks,
-        "out_of_stock_clicks": oos_clicks,
-        "out_of_stock_click_share": pct(oos_clicks, total_clicks),
-        "in_stock_zero_clicks": sum(1 for r in rows if r.get("availability", "").strip().lower() != "out of stock" and clicks_of(r) == 0) if has_clicks else None,
+        "restock_first": [{
+            "product": product_name(items),
+            "item_group_id": items[0].get("item_group_id", ""),
+            "variants": len(items),
+            "past_clicks": sum(clicks_of(r) for r in items),
+        } for items in restock[:12] if not has_clicks or sum(clicks_of(r) for r in items) > 0],
     }
-    if pct(len(oos_rows), total) >= 15:
-        add_issue(issues, "high_out_of_stock", "High share of out-of-stock items", "medium", "high", "medium", len(oos_rows), total,
-                  f"{pct(len(oos_rows), total)}% of items are out of stock"
-                  + (f" and they still drew {pct(oos_clicks, total_clicks)}% of clicks" if has_clicks and oos_clicks else "")
-                  + ". Restock the best sellers, or exclude long-term out-of-stock variants so budget goes to items people can buy. See the product type table.",
-                  "Operations / Performance", oos_rows)
+    no_date = [r for r in rows if r.get("availability", "").strip().lower() in {"preorder", "backorder"} and not has_value(r, "availability_date")]
+    add_issue(issues, "missing_availability_date", "Preorder or backorder without availability_date", "high", "high", "low", len(no_date), total,
+              "Google requires availability_date (the date the item ships) on preorder and backorder items; without it they can be disapproved.", "Feed owner / Operations", no_date)
 
     policy_score = 0
     policy_score += score_ratio((total - len(claim_rows)) / total, 1)
@@ -784,34 +1001,26 @@ def analyze(rows: List[Dict[str, str]], focus: str = "overall Google Shopping re
         by_pt[pt].append(r)
     product_type_summary = []
     for pt, items in sorted(by_pt.items(), key=lambda kv: len(kv[1]), reverse=True)[:25]:
-        oos_items = [r for r in items if r.get("availability", "").lower().strip() == "out of stock"]
-        entry = {"product_type": pt, "products": len(items), "out_of_stock": len(oos_items), "out_of_stock_percent": pct(len(oos_items), len(items))}
-        if has_clicks:
-            entry["clicks"] = sum(clicks_of(r) for r in items)
-            entry["out_of_stock_clicks"] = sum(clicks_of(r) for r in oos_items)
+        oos_items = [r for r in items if is_oos(r)]
+        pt_groups = {r.get("item_group_id") or r.get("id") for r in items}
+        entry = {"product_type": pt, "products": len(items), "out_of_stock": len(oos_items), "out_of_stock_percent": pct(len(oos_items), len(items)),
+                 "product_groups": len(pt_groups), "groups_not_serving": len(pt_groups & set(full_oos))}
         product_type_summary.append(entry)
 
-    # Title rewrite examples: one per product group, weakest and most-clicked first
-    weak_ids = {}
-    for bucket in (brand_missing_title, short_title, caps_title, pt_missing_title):
-        for r in bucket:
-            weak_ids.setdefault(id(r), r)
-    weak_title_rows = sorted(weak_ids.values(), key=lambda r: -clicks_of(r)) if has_clicks else list(weak_ids.values())
+    # A suggested title for every item, in the feed's own title style
+    suggested = [house_title(r, style, brand_display, title_case) for r in rows]
+    changed = [i for i, r in enumerate(rows) if suggested[i] and suggested[i] != re.sub(r"\s+", " ", r.get("title", "").strip())]
+    # Examples for the report: one per product group, most-clicked first
+    order = sorted(changed, key=lambda i: -clicks_of(rows[i])) if has_clicks else changed
     seen_groups = set()
     title_rewrites = []
-    for r in weak_title_rows:
+    for i in order:
+        r = rows[i]
         gid = r.get("item_group_id") or r.get("id") or r.get("title")
         if gid in seen_groups:
             continue
         seen_groups.add(gid)
-        suggestion = improved_title(r, brand_display)
-        if suggestion.strip().lower() == r.get("title", "").strip().lower():
-            continue
-        title_rewrites.append({
-            "id": r.get("id", ""),
-            "current_title": r.get("title", ""),
-            "suggested_structure": suggestion,
-        })
+        title_rewrites.append({"id": r.get("id", ""), "current_title": r.get("title", ""), "suggested_structure": suggested[i]})
         if len(title_rewrites) >= 12:
             break
 
@@ -823,6 +1032,31 @@ def analyze(rows: List[Dict[str, str]], focus: str = "overall Google Shopping re
         or (domains.most_common(1)[0][0] if domains else "") or "Product feed"
 
     roadmap = build_roadmap(issues)
+
+    # Every item with its issues and its suggested title, for the full lists
+    codes = [i["code"] for i in issues]
+    changed_set = set(changed)
+    item_issues: Dict[int, List[int]] = defaultdict(list)
+    for n, issue in enumerate(issues):
+        for ix in issue["item_index"]:
+            item_issues[ix].append(n)
+    items = [{
+        "id": r.get("id", ""),
+        "item_group_id": r.get("item_group_id", ""),
+        "title": r.get("title", ""),
+        "suggested_title": suggested[i],
+        "title_changed": i in changed_set,
+        "availability": r.get("availability", ""),
+        "issues": [codes[n] for n in item_issues.get(i, [])],
+        "brand": r.get("brand", ""),
+        "gender": r.get("gender", ""),
+        "age_group": r.get("age_group", ""),
+        "color": r.get("color", ""),
+        "size": r.get("size", ""),
+        "product_type": r.get("product_type", ""),
+        "google_product_category": r.get("google_product_category", ""),
+        "clicks": clicks_of(r) if has_clicks else "",
+    } for i, r in enumerate(rows)]
 
     return {
         "focus": focus,
@@ -843,6 +1077,9 @@ def analyze(rows: List[Dict[str, str]], focus: str = "overall Google Shopping re
         "feed_name": feed_name,
         "brand_display": {k: v for k, v in brand_display.items() if k != v},
         "all_issues": issues,
+        "title_style": {k: v for k, v in style.items() if k != "brand_text"},
+        "titles_changed": len(changed),
+        "items": items,
     }
 
 
@@ -862,7 +1099,7 @@ def build_roadmap(issues: List[Dict[str, Any]]) -> List[Dict[str, str]]:
 
     content = ("title", "description", "image")
     w1 = pick(lambda i: i["effort"] == "low" and i["severity"] in {"critical", "high"} and not any(c in i["code"] for c in content))
-    w2 = pick(lambda i: not any(c in i["code"] for c in content) and i["code"] not in {"high_out_of_stock"})
+    w2 = pick(lambda i: not any(c in i["code"] for c in content))
     w3 = pick(lambda i: any(c in i["code"] for c in content))
     w4 = pick(lambda i: True, 3)
     return [
@@ -870,13 +1107,14 @@ def build_roadmap(issues: List[Dict[str, Any]]) -> List[Dict[str, str]]:
          + ". Then re-run the audit and note the new score."},
         {"period": "Week 2", "focus": "Remaining feed data", "actions": "; ".join(w2) or "Fix remaining identifiers, product type and commercial attributes."},
         {"period": "Week 3", "focus": "Titles, descriptions, images", "actions": "; ".join(w3) or "Improve titles, descriptions, main images and additional image coverage."},
-        {"period": "Week 4", "focus": "Stock, retest, compare", "actions": ("; ".join(w4) + ". " if w4 else "")
-         + "Check Merchant Center diagnostics, re-run the audit, compare the score with week 1 and repeat the loop."},
+        {"period": "Week 4", "focus": "Retest and compare", "actions": ("; ".join(w4) + ". " if w4 else "")
+         + "Check Merchant Center diagnostics, restock the most-clicked products that are fully out of stock, re-run the audit, compare the score with week 1 and repeat the loop."},
     ]
 
 
 def write_csv(path: Path, rows: List[Dict[str, Any]], fields: List[str]) -> None:
-    with path.open("w", newline="", encoding="utf-8") as f:
+    # utf-8-sig so Excel opens accents and apostrophes correctly
+    with path.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         for row in rows:
@@ -984,8 +1222,9 @@ small {{ color: var(--muted); }}
 <h2>Quick wins</h2>
 <table><tr><th>Quick win</th><th>Affected</th><th>Recommendation</th><th>Owner</th></tr>{qw_rows}</table>
 
-<h2>Product type summary</h2>
-<table><tr><th>Product type</th><th>Products</th><th>Out of stock</th></tr>{pt_rows}</table>
+<h2>Stock now</h2>
+<p>Out-of-stock is today's status. Out-of-stock items stay approved but do not serve in Shopping ads until they are back in stock. {esc(report['stock']['products_fully_out_of_stock'])} of {esc(report['stock']['products'])} products have no variant in stock and are not showing now.</p>
+<table><tr><th>Product type</th><th>Items</th><th>Out of stock now</th></tr>{pt_rows}</table>
 
 <h2>Title rewrite examples</h2>
 <table><tr><th>ID</th><th>Current title</th><th>Suggested structure</th></tr>{rewrite_rows}</table>
@@ -994,7 +1233,7 @@ small {{ color: var(--muted); }}
 <table><tr><th>Period</th><th>Focus</th><th>Actions</th></tr>{roadmap_rows}</table>
 
 <div class='footer'>
-<p>This report is a first-pass diagnostic. It does not replace Merchant Center diagnostics, policy review or expert feed management.</p>
+<p>This report is a first-pass diagnostic of the exported feed, not an official Google audit. It does not replace Merchant Center diagnostics, policy review or expert feed management. The complete item lists are in all_items.csv and affected_items_by_issue.csv.</p>
 </div>
 
 <div class='branded-footer'>
@@ -1007,17 +1246,23 @@ small {{ color: var(--muted); }}
 
 def render_artifact(report: Dict[str, Any]) -> str:
     """Self-contained page for a Claude artifact (claude.ai chat or the artifacts publish tool).
-    One HTML file, data embedded as JSON, only Google Fonts loaded from outside, light and dark themes."""
+    One HTML file, data embedded as JSON, only Google Fonts loaded from outside, light and dark themes.
+    Carries every item with its issues and suggested title, so the page holds the full lists, not samples."""
     template = (Path(__file__).resolve().parent / "artifact_template.html").read_text(encoding="utf-8")
-    page = dict(report)
+    page = {k: v for k, v in report.items() if k not in ("items", "all_issues", "top_issues", "quick_wins")}
     # A shared page must not leak local paths (user folders, temp dirs): keep file names only
     for k in ("input_file", "parsed_file"):
         if page.get(k):
             page[k] = Path(page[k]).name
-    # Samples live once, in all_issues; drop the copies to keep the page small
-    page["top_issues"] = [{k: v for k, v in i.items() if k != "samples"} for i in report.get("top_issues", [])]
-    page["quick_wins"] = [{k: v for k, v in i.items() if k != "samples"} for i in report.get("quick_wins", [])]
-    data = json.dumps(page, ensure_ascii=False)
+    strip = lambda i: {k: v for k, v in i.items() if k not in ("samples", "item_index")}
+    page["all_issues"] = [strip(i) for i in report.get("all_issues", [])]
+    page["top_issues"] = [strip(i) for i in report.get("top_issues", [])]
+    page["quick_wins"] = [strip(i) for i in report.get("quick_wins", [])]
+    # Items as compact rows: [id, title, suggested title or "" when unchanged, availability, [issue numbers]]
+    codes = {i["code"]: n for n, i in enumerate(report.get("all_issues", []))}
+    page["items"] = [[it["id"], it["title"], it["suggested_title"] if it["title_changed"] else "", it["availability"],
+                      [codes[c] for c in it["issues"]]] for it in report.get("items", [])]
+    data = json.dumps(page, ensure_ascii=False, separators=(",", ":"))
     # Keep the JSON inert inside <script>: no closing tag, no HTML comment openers
     data = data.replace("</", "<\\/").replace("<!--", "<\\!--")
     title = f"{report.get('feed_name') or 'Product'} feed audit"
@@ -1026,33 +1271,63 @@ def render_artifact(report: Dict[str, Any]) -> str:
 
 def save_outputs(report: Dict[str, Any], out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "feed_readiness_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    # The JSON keeps the summary; the per-item lists go to the CSV files below
+    summary = {k: v for k, v in report.items() if k != "items"}
+    summary["all_issues"] = [{k: v for k, v in i.items() if k != "item_index"} for i in report["all_issues"]]
+    summary["top_issues"] = [{k: v for k, v in i.items() if k != "item_index"} for i in report["top_issues"]]
+    summary["quick_wins"] = [{k: v for k, v in i.items() if k != "item_index"} for i in report["quick_wins"]]
+    (out_dir / "feed_readiness_report.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     (out_dir / "feed_readiness_report.html").write_text(render_html(report), encoding="utf-8")
     (out_dir / "feed_audit_artifact.html").write_text(render_artifact(report), encoding="utf-8")
+    old = out_dir / "issue_samples.csv"
+    if old.exists():
+        old.unlink()  # replaced by the complete lists
 
-    sample_rows = []
+    titles = {i["code"]: i["title"] for i in report["all_issues"]}
+    severity = {i["code"]: i["severity"] for i in report["all_issues"]}
+    items = report["items"]
+
+    # 1. Every item: its issues and its suggested title
+    write_csv(out_dir / "all_items.csv", [dict(it,
+              issue_count=len(it["issues"]),
+              issues="; ".join(titles[c] for c in it["issues"]),
+              title_changed="yes" if it["title_changed"] else "no",
+              serving_in_shopping_ads_now="no - out of stock" if it["availability"].strip().lower() == "out of stock" else "yes")
+              for it in items],
+              ["id", "item_group_id", "title", "suggested_title", "title_changed", "issue_count", "issues", "availability",
+               "serving_in_shopping_ads_now", "brand", "gender", "age_group", "color", "size", "product_type", "google_product_category", "clicks"])
+
+    # 2. One row per issue and item, to filter by issue
+    long_rows = []
     for issue in report["all_issues"]:
-        for s in issue.get("samples", [])[:25]:
-            sample_rows.append({
-                "issue_code": issue["code"],
-                "issue_title": issue["title"],
-                "severity": issue["severity"],
-                "id": s.get("id", ""),
-                "title": s.get("title", ""),
-                "product_type": s.get("product_type", ""),
-                "recommendation": issue["recommendation"],
-            })
-    write_csv(out_dir / "issue_samples.csv", sample_rows, ["issue_code", "issue_title", "severity", "id", "title", "product_type", "recommendation"])
+        for ix in issue["item_index"]:
+            it = items[ix]
+            long_rows.append({"issue_code": issue["code"], "issue": issue["title"], "severity": issue["severity"],
+                              "id": it["id"], "item_group_id": it["item_group_id"], "title": it["title"],
+                              "suggested_title": it["suggested_title"], "product_type": it["product_type"], "availability": it["availability"]})
+    write_csv(out_dir / "affected_items_by_issue.csv", long_rows,
+              ["issue_code", "issue", "severity", "id", "item_group_id", "title", "suggested_title", "product_type", "availability"])
+
+    # 3. Title changes, plus a ready supplemental feed (id + title) for Merchant Center
+    changed = [it for it in items if it["title_changed"]]
+    write_csv(out_dir / "title_rewrites.csv", changed, ["id", "item_group_id", "title", "suggested_title", "availability"])
+    with (out_dir / "title_supplemental_feed.tsv").open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, delimiter="\t", lineterminator="\n")
+        w.writerow(["id", "title"])
+        for it in changed:
+            w.writerow([it["id"], it["suggested_title"]])
 
     qw_rows = [{
         "quick_win": i["title"],
+        "severity": severity[i["code"]],
+        "items": i["count"],
         "affected_percent": i["affected_percent"],
         "impact": i["impact"],
         "effort": i["effort"],
         "owner": i["owner"],
         "recommendation": i["recommendation"],
     } for i in report["quick_wins"]]
-    write_csv(out_dir / "quick_wins.csv", qw_rows, ["quick_win", "affected_percent", "impact", "effort", "owner", "recommendation"])
+    write_csv(out_dir / "quick_wins.csv", qw_rows, ["quick_win", "severity", "items", "affected_percent", "impact", "effort", "owner", "recommendation"])
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1060,6 +1335,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("feed", help="Path to CSV, TSV, TXT, XML or ZIP feed export")
     parser.add_argument("--out", default="feed_audit_output", help="Output folder")
     parser.add_argument("--focus", default="overall Google Shopping readiness", help="Audit focus")
+    parser.add_argument("--title-case", choices=["keep", "title"], default="keep",
+                        help="keep: suggested titles follow the feed's own case (e.g. ALL CAPS house style); title: Title Case")
     args = parser.parse_args(argv)
 
     feed_path = Path(args.feed).expanduser().resolve()
@@ -1068,13 +1345,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     try:
         rows, actual_path = load_feed(feed_path)
-        report = analyze(rows, args.focus)
+        report = analyze(rows, args.focus, args.title_case)
         report["input_file"] = str(feed_path)
         report["parsed_file"] = str(actual_path)
-        save_outputs(report, Path(args.out).expanduser().resolve())
+        out = Path(args.out).expanduser().resolve()
+        save_outputs(report, out)
+        st = report["stock"]
         print(f"Feed readiness score: {report['overall_score']}/100 - {report['verdict']}")
-        print(f"Products analyzed: {report['total_products']}")
-        print(f"Report written to: {Path(args.out).expanduser().resolve() / 'feed_readiness_report.html'}")
+        print(f"Products analyzed: {report['total_products']} items in {st['products']} products")
+        print(f"Not serving now (fully out of stock): {st['products_fully_out_of_stock']} products; {st['out_of_stock']} items out of stock")
+        print(f"Suggested titles: {report['titles_changed']} changed, style {report['title_style']['case']}/{report['title_style']['brand_mode']}")
+        print(f"Report written to: {out}")
         print("Top issues:")
         for issue in report["top_issues"][:5]:
             print(f"- {issue['title']} ({issue['affected_percent']}% affected) - {issue['recommendation']}")

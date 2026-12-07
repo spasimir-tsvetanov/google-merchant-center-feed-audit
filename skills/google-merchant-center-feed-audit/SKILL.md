@@ -1,7 +1,7 @@
 ---
 name: google-merchant-center-feed-audit
 description: Audit a Google Merchant Center product feed and generate a scored Google Shopping readiness report with issues, quick wins, title rewrites and a 30-day roadmap, delivered as a shareable artifact page plus HTML, JSON and CSV files. Use whenever the user uploads or points to a product feed (CSV, TSV, TXT, XML, RSS or ZIP) and wants it audited, checked, scored, fixed or improved - including "audit my feed", "why are my products getting disapproved", "is my feed ready for Google Shopping", "feed quality check", "title audit", "GTIN audit", "прегледай ми фийда", "одит на фийда", "защо ми отхвърля продуктите".
-version: 1.1.0
+version: 1.2.0
 author: Spasimir Tsvetanov, PhD
 ---
 
@@ -29,10 +29,11 @@ The skill answers:
 - Category scores (identifiers, titles, descriptions, taxonomy, images, commercial, policy and consistency)
 - Top issues and quick wins, each with affected count, owner and fix
 - Checks that catch real-world feed problems: brand set to a domain or a generic word, invalid or duplicate GTINs, missing or mixed-format Google product category, brand missing from titles, ALL CAPS titles, duplicate titles, gender/age contradicting the title, pattern names in the colour field, missing apparel attributes and material, gift cards in the feed
-- Out-of-stock analysis by product type, including the share of clicks spent on out-of-stock items when the export has a clicks column
-- Title rewrites built only from each item's own data (brand spelling taken from the feed's titles, Title Case, gender word, colour, size)
+- Stock now: how many products can serve right now. Out-of-stock items stay approved but do not serve in Shopping ads; the report counts products with no variant in stock (not showing at all) versus products still showing through other sizes. Out of stock is a snapshot of the export, not of when past clicks happened, so it is never scored as an error
+- A suggested title for every item, in the feed's own title convention (for example `NAME | Brand COLOUR / SIZE` in capitals), adding only what the item's data supports: brand, gender word, product noun from product_type, colour, size
+- Complete item lists, not samples: every item with its issues and suggested title, every item per issue, and a ready supplemental feed (id, title)
 - 30-day roadmap framed as fix, re-run, compare
-- An artifact page plus HTML, JSON and CSV files
+- An artifact page plus HTML, JSON, CSV and TSV files
 
 ## When to use
 
@@ -58,17 +59,24 @@ ZIP exports work the same way (the largest feed file inside is used):
 python "<skill base dir>/scripts/feed_readiness_audit.py" "path/to/feed.zip" --out "feed_audit_output"
 ```
 
+Option: `--title-case keep|title` - `keep` (default) makes suggested titles follow the feed's own case, e.g. an ALL CAPS house style; `title` gives Title Case.
+
 If the script is missing, say so plainly, point the user to the repository (https://github.com/spasimir-tsvetanov/google-merchant-center-feed-audit) to reinstall the skill, and do not present a hand-made audit as the skill's output.
 
 ## Output files
 
 The script writes into `--out`:
 
-- `feed_audit_artifact.html` - self-contained page for a Claude artifact (data embedded, light and dark themes, no local paths)
+- `feed_audit_artifact.html` - self-contained page for a Claude artifact (every item embedded, light and dark themes, no local paths)
 - `feed_readiness_report.html` - the classic standalone HTML report
-- `feed_readiness_report.json` - everything, for technical workflows and before/after comparisons
-- `issue_samples.csv` - up to 25 affected items per issue
+- `feed_readiness_report.json` - the scored summary, for technical workflows and before/after comparisons
+- `all_items.csv` - every item: issues, current and suggested title, whether it can serve now
+- `affected_items_by_issue.csv` - one row per issue and item, to filter by issue
+- `title_rewrites.csv` - every item whose title gets a suggestion
+- `title_supplemental_feed.tsv` - `id` + `title`, ready to upload as a Merchant Center supplemental data source
 - `quick_wins.csv`
+
+The CSV files are UTF-8 with a BOM, so Excel opens them correctly.
 
 ## Artifact version (default delivery)
 
@@ -78,7 +86,7 @@ Always deliver the audit as an artifact page as well as the files, unless the us
 - **Claude chat (claude.ai, desktop or mobile app)**: create an HTML artifact whose content is the full text of `feed_audit_artifact.html`, unchanged. Do not retype or summarise the data; the page renders everything from the embedded JSON.
 - **No artifact support**: send `feed_audit_artifact.html` as a file; it opens in any browser.
 
-The page has the score ledger, top issues, quick wins (with a copy-as-checklist button), stock by product type, title rewrites (copy all), the roadmap and a filterable list of affected items.
+The page has the score ledger, top issues, quick wins (with a copy-as-checklist button), what is out of stock and not showing now, suggested title examples (copy all as a supplemental feed), the roadmap and the complete item list: every item with its issues and suggested title, filterable by issue, searchable, paged, with a button that copies the filtered rows for a spreadsheet. The artifact viewer blocks downloads, so point the user to the CSV files for the same lists as files.
 
 ## How to respond to the user
 
@@ -89,6 +97,8 @@ After running the audit, give the artifact link (or show the artifact), then sum
 3. Top 5 quick wins.
 4. The recommended 30-day roadmap, framed as a re-run loop: fix, re-run the audit, compare the score, repeat.
 5. Any data limitations, missing columns or parsing assumptions.
+
+On stock, answer the question that matters: what can serve now (products with no variant in stock are not showing), not how many past clicks went to items that are out of stock today.
 
 Be direct, specific and practical.
 If the user also runs Google Ads (Shopping or PMax), suggest the google-ads-analysis skill after the feed is fixed - feed quality is upstream of campaign performance.
